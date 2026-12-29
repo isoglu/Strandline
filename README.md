@@ -84,7 +84,7 @@ AIs that are running, and the folder they work in
 
 Seats
   claude-checkout      ~/Projects/shop
-                       rebuilding the checkout page, tests run until about 4 pm, 0 minutes ago
+                       rebuilding the checkout page, tests run until 4 pm, 0 minutes ago
   codex-trailer        ~/Projects/film
                        rendering scenes 2 to 5, do not touch renders/, 0 minutes ago
 ```
@@ -99,7 +99,7 @@ strandline who
 
 You need Apple's Command Line Tools (`xcode-select --install`). The first call builds the program, which takes a few seconds. If your shell can't find `strandline`, add `~/.local/bin` to your `PATH`.
 
-It is tested on macOS 26 with Apple silicon.
+It is tested on macOS 15 and 26 with Apple silicon.
 
 To update, run `git -C ~/.strandline-app pull`. To remove it, delete `~/.strandline-app`, `~/.local/bin/strandline` and `~/.strandline`, where it keeps its notes.
 

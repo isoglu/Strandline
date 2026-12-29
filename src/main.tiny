@@ -1,0 +1,31 @@
+# Called by the script `strandline` with the home folder, the folder for its own data, and then what the user typed.
+import copies, disk, fs, seats
+
+def run(args: list[str]) -> i64 raises IoError, ValueError:
+    home, data, command = args[1], args[2], args[3]
+    if command == "look" or command == "changes":
+        folders = [line for line in fs.read_text(data + "/folders")?.splitlines() if line != ""]
+        disk.look(data, folders)?
+        if command == "changes":
+            disk.show_changes(data, home, folders, i64(args[4])?)?
+    elif command == "big":
+        disk.show_big(args[4], home)?
+    elif command == "copies":
+        copies.show_copies(data, home, args[4:])?
+    elif command == "sit":
+        seats.sit(data, args[4], args[5], " ".join(" ".join(args[6:]).splitlines()))?
+    elif command == "leave":
+        seats.leave(data, args[4])?
+    elif command == "who":
+        seats.show_who(data, home, seats.read_uses(fs.read_text("/dev/stdin")?))?
+    elif command == "check":
+        return 1 if seats.show_check(data, home, args[4], args[5] != "", seats.read_uses(fs.read_text("/dev/stdin")?))? else 0
+    return 0
+
+def main(args: list[str]):
+    try:
+        exit(run(args)?)
+    except IoError as e:
+        exit(f"strandline: {e}")
+    except ValueError as e:
+        exit(f"strandline: {e}")

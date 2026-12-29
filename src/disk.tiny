@@ -1,0 +1,218 @@
+# What is on the disk, and what changed since an earlier look.
+import fs, time
+
+struct File:
+    path: str
+    size: i64       # room on the disk, -1 for a folder that could not be read
+    time: i64       # of the last change
+
+struct Change:
+    before: i64     # -1 if it was not there
+    after: i64      # -1 if it is gone
+
+struct Group:
+    new: i64 = 0
+    gone: i64 = 0
+    changed: i64 = 0
+    grown: i64 = 0
+
+def now() -> i64:
+    return i64(time.time())
+
+def scan(folder: str) -> list[File] raises IoError:
+    # shortcut: a line break in a file name becomes a space, escape it if two names ever meet that way
+    return [File(" ".join(path.split("\n")) if "\n" in path else path, size, when) for path, size, when in sorted(fs.scan(folder)?)]
+
+def inside(path: str, folder: str) -> bool:
+    return path == folder or folder == "/" or len(path) > len(folder) and path[len(folder)] == "/" and path.startswith(folder)
+
+def state_name(data: str, folder: str) -> str:
+    return data + "/state/" + "%".join(folder.split("/"))
+
+def load(name: str) -> list[File] raises IoError, ValueError:
+    files: list[File] = []
+    for line in fs.read_text(name)?.splitlines():
+        parts = line.split(" ", 2)
+        files.append(File(parts[2], i64(parts[0])?, i64(parts[1])?))
+    return files
+
+def save(name: str, files: list[File]) raises IoError:
+    fs.write_text(name, "\n".join([f"{f.size} {f.time} {f.path}" for f in files]))?
+
+def compare(old: list[File], move new: list[File], mut diary: list[str]) -> list[File]:
+    """Notes every difference, and gives the files to remember. Both lists are in order."""
+    closed = [f.path for f in new if f.size < 0]
+    kept: list[File] = []
+    i = 0
+    for f in new:
+        while i < len(old) and old[i].path < f.path:
+            missing(old[i], closed, mut diary, mut kept)
+            i += 1
+        before = -1
+        if i < len(old) and old[i].path == f.path:
+            before = old[i].size
+            same = before == f.size and old[i].time == f.time
+            i += 1
+            if same:
+                continue
+        if f.size >= 0:
+            diary.append(f"{before} {f.size} {f.path}")
+    while i < len(old):
+        missing(old[i], closed, mut diary, mut kept)
+        i += 1
+    if len(kept) == 0:
+        return new
+    kept.extend(new)
+    return sorted(kept, key=lambda f: f.path)
+
+def missing(f: File, closed: list[str], mut diary: list[str], mut kept: list[File]):
+    for folder in closed:
+        if inside(f.path, folder):      # not gone, only out of sight
+            kept.append(f)
+            return
+    if f.size >= 0:
+        diary.append(f"{f.size} -1 {f.path}")
+
+def look(data: str, folders: list[str]) raises IoError, ValueError:
+    """Compares each folder with the last look, and writes the differences into the diary."""
+    known = [f.path for f in scan(data + "/state")?]
+    diary: list[str] = []
+    for folder in folders:
+        files = scan(folder)?
+        name = state_name(data, folder)
+        if name in known:
+            files = compare(load(name)?, files, mut diary)
+        else:
+            print(f"First look at {folder}: {len(files)} files. Changes show from the next look on.")
+        save(name, files)?
+    when = now()
+    for f in scan(data + "/diary")?:
+        when = max(when, i64(f.path.split("/")[-1])? + 1)      # never write over an earlier page
+    fs.write_text(f"{data}/diary/{when}", "\n".join(diary))?
+
+def net_changes(data: str, since: i64) -> tuple[dict[str, Change], i64] raises IoError, ValueError:
+    """The difference between then and now for each file, and the time that it really starts from."""
+    net: dict[str, Change] = {}
+    start = 0
+    for f in scan(data + "/diary")?:
+        when = i64(f.path.split("/")[-1])?
+        if start == 0 or when <= since:
+            start = when
+            continue      # the changes before this look are older than what was asked for
+        for line in fs.read_text(f.path)?.splitlines():
+            parts = line.split(" ", 2)
+            before, after = i64(parts[0])?, i64(parts[1])?
+            if parts[2] in net:
+                net[parts[2]].after = after
+            else:
+                net[parts[2]] = Change(before, after)
+    return (net, start)
+
+def size_text(size: i64) -> str:
+    amount = abs(f64(size))
+    sign = "-" if size < 0 else ""
+    if amount >= 1e9:
+        return f"{sign}{amount / 1e9:.1f} GB"
+    if amount >= 1e6:
+        return f"{sign}{amount / 1e6:.1f} MB"
+    return f"{sign}{amount / 1e3:.0f} kB"
+
+def ago(seconds: i64) -> str:
+    if seconds < 7200:
+        return f"{seconds // 60} minutes"
+    return f"{seconds // 3600} hours" if seconds < 172800 else f"{seconds // 86400} days"
+
+def short(path: str, home: str) -> str:
+    text = "~" + path[len(home):] if inside(path, home) else path
+    return text if len(text) <= 90 else text[:40] + " ... " + text[-45:]
+
+def place(path: str, folders: list[str]) -> str:
+    """The folder that a change is counted for: two levels below the one that is watched."""
+    for folder in folders:
+        if inside(path, folder):
+            depth = len(folder.split("/")) + 2
+            parts = path.split("/")
+            return "/".join(parts[:min(depth, len(parts) - 1)])
+    return path
+
+def show_changes(data: str, home: str, folders: list[str], hours: i64) raises IoError, ValueError:
+    net, start = net_changes(data, now() - hours * 3600)?
+    groups: dict[str, Group] = {}
+    new: list[tuple[i64, str]] = []
+    gone: list[tuple[i64, str]] = []
+    arrived: dict[str, i64] = {}
+    for path, change in net.items():
+        if change.before < 0 and change.after < 0:
+            continue      # came and went in between
+        key = place(path, folders)
+        if key not in groups:
+            groups[key] = Group()
+        if change.before < 0:
+            groups[key].new += 1
+            new.append((-change.after, path))
+            arrived[f"{change.after} {path.split("/")[-1]}"] = 1
+        elif change.after < 0:
+            groups[key].gone += 1
+            gone.append((-change.before, path))
+        else:
+            groups[key].changed += 1
+        groups[key].grown += max(change.after, 0) - max(change.before, 0)
+    print(f"Changes in the last {ago(max(now() - start, 0))}")
+    if len(groups) == 0:
+        print("  none")
+        return
+    print(f"\n{"size":>12} {"new":>8} {"gone":>8} {"changed":>8}  folder")
+    order = sorted([(-abs(g.grown), -(g.new + g.gone + g.changed), key) for key, g in groups.items()])
+    for _, _, key in order[:15]:
+        g = groups[key]
+        print(f"{size_text(g.grown):>12} {g.new:>8} {g.gone:>8} {g.changed:>8}  {short(key, home)}")
+    if len(order) > 15:
+        print(f"{"":>12} and {len(order) - 15} more folders with smaller changes")
+    lost = [(size, path) for size, path in gone if f"{-size} {path.split("/")[-1]}" not in arrived]
+    if len(lost) < len(gone):
+        print(f"\n{len(gone) - len(lost)} of the {len(gone)} files that are gone seem to have moved: one with the same name and size is new elsewhere.")
+    show_largest("Gone", lost, home)
+    show_largest("New", new, home)
+
+def show_largest(title: str, files: list[tuple[i64, str]], home: str):
+    if len(files) > 0:
+        print(f"\n{title}, largest first")
+        for size, path in sorted(files.copy())[:10]:
+            print(f"{size_text(-size):>12}  {short(path, home)}")
+
+def show_big(folder: str, home: str) raises IoError:
+    sizes: dict[str, i64] = {}
+    total = 0
+    closed = 0
+    depth = 0
+    for f in scan(folder)?:
+        if f.size < 0:
+            closed += 1
+            continue
+        parts = f.path[len(folder):].split("/", 2)
+        name = parts[1] + "/" if len(parts) > 2 else "files right here"
+        sizes[name] = sizes.get(name, 0) + f.size
+        total += f.size
+    print(f"{size_text(total)} in {short(folder, home)}\n")
+    order = sorted([(-size, name) for name, size in sizes.items()])
+    for size, name in order[:20]:
+        bar = "#".join(["" for _ in range(1 + size * 30 // min(order[0][0], -1))])      # joining 31 empty texts gives 30 signs
+        print(f"{size_text(-size):>12}  {name:<40} {bar}")
+    if closed > 0:
+        print(f"\n{closed} folders could not be read, so this is not everything.")
+
+def test_inside():
+    assert inside("/a/b", "/a") and inside("/a", "/a") and inside("/a", "/")
+    assert not inside("/ab", "/a") and not inside("/", "/a")
+
+def test_compare():
+    old = [File("/x/a", 1, 1), File("/x/b", 2, 1), File("/x/c", 3, 1), File("/x/shut/d", 4, 1)]
+    diary: list[str] = []
+    files = compare(old, [File("/x/a", 1, 1), File("/x/c", 3, 2), File("/x/new", 5, 1), File("/x/shut", -1, 0)], mut diary)
+    assert diary == ["2 -1 /x/b", "3 3 /x/c", "-1 5 /x/new"]
+    assert [f.path for f in files] == ["/x/a", "/x/c", "/x/new", "/x/shut", "/x/shut/d"]
+
+def test_texts():
+    assert size_text(-2500000000) == "-2.5 GB" and size_text(4096) == "4 kB"
+    assert ago(600) == "10 minutes" and ago(90000) == "25 hours" and ago(864000) == "10 days"
+    assert place("/h/P/a/b/c/d", ["/h/P"]) == "/h/P/a/b" and place("/h/P/a", ["/h/P"]) == "/h/P"

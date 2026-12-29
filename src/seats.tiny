@@ -1,0 +1,148 @@
+# Who is working where. AIs that run are found by themselves; a seat adds what one of them is doing.
+import fs
+from disk import ago, inside, now, scan, short, size_text
+
+HOUR = 3600
+
+struct Use:
+    program: str
+    process: i64
+    kind: str       # `cwd` for the folder that a program works in, else a number for an open file
+    path: str
+
+struct Seat:
+    name: str
+    time: i64
+    folder: str
+    note: str
+
+def ai(program: str) -> str | None:
+    """What to call a program that is an AI, or part of one."""
+    names = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "hermes": "Hermes", "gemini": "Gemini",
+             "language_server": "Antigravity", "llama-server": "local model"}
+    return names.get(program.lower())
+
+def read_uses(text: str) -> list[Use]:
+    """The answer of `lsof -Fcfn`: a line for each value, which starts with a letter for its meaning."""
+    uses: list[Use] = []
+    program = ""
+    kind = ""
+    process = 0
+    for line in text.splitlines():
+        value = line[1:]
+        if line.startswith("p"):
+            try:
+                process = i64(value)?
+            except ValueError as e:
+                process = 0
+        elif line.startswith("c"):
+            program = value.compact()
+        elif line.startswith("f"):
+            kind = value.compact()
+        elif line.startswith("n/"):
+            uses.append(Use(program, process, kind, value.compact()))
+    return uses
+
+def read_seats(data: str) -> list[Seat] raises IoError, ValueError:
+    seats: list[Seat] = []
+    for f in scan(data + "/seats")?:
+        lines = fs.read_text(f.path)?.splitlines()
+        if len(lines) >= 3:      # an empty file is a seat that somebody left
+            seats.append(Seat(f.path.split("/")[-1], i64(lines[0])?, lines[1], " ".join(lines[2:])))
+    return seats
+
+def sit(data: str, name: str, folder: str, note: str) raises IoError, ValueError:
+    if name == "" or "/" in name or name.startswith("."):
+        exit("the name of a seat cannot be empty, contain / or start with a dot")
+    if note == "":
+        exit("say what you are doing, so that the others know")
+    for seat in read_seats(data)?:
+        if seat.name == name and seat.folder != folder:
+            exit(f"{name} already has a seat in {seat.folder}: take another name, or leave that seat first if it is yours")
+    fs.write_text(f"{data}/seats/{name}", f"{now()}\n{folder}\n{note}\n")?
+
+def leave(data: str, name: str) raises IoError, ValueError:
+    for seat in read_seats(data)?:
+        if seat.name == name:
+            fs.write_text(f"{data}/seats/{name}", "")?
+            return
+    exit(f"nobody called {name} has a seat")
+
+def seat_text(seat: Seat, home: str) -> str:
+    age = now() - seat.time
+    old = " (maybe gone: no news since)" if age > 12 * HOUR else ""
+    return f"{seat.name:<20} {short(seat.folder, home)}\n{"":>22} {seat.note}, {ago(age)} ago{old}"
+
+def programs(uses: list[Use]) -> list[tuple[str, i64]]:
+    """The programs in there and how many processes each has, most first."""
+    seen: dict[tuple[str, i64], bool] = {}
+    counts: dict[str, i64] = {}
+    for use in uses:
+        if (use.program, use.process) not in seen:
+            seen[(use.program, use.process)] = True
+            counts[use.program] = counts.get(use.program, 0) + 1
+    return [(name, -count) for count, name in sorted([(-count, name) for name, count in counts.items()])]
+
+def show_who(data: str, home: str, uses: list[Use]) raises IoError, ValueError:
+    places: dict[tuple[str, str], i64] = {}
+    for use in uses:
+        name = ai(use.program)
+        if use.kind == "cwd" and name is not None:
+            key = (name.copy(), use.path)
+            places[key] = places.get(key, 0) + 1
+    print("AIs that are running, and the folder they work in")
+    for (name, path), count in sorted([(key, count) for key, count in places.items()]):
+        where = "(does not say where)" if path == "/" else short(path, home)
+        print(f"  {name:<14} {count:>3} {"process  " if count == 1 else "processes"}  {where}")
+    if len(places) == 0:
+        print("  none")
+    print("\nSeats")
+    seats = read_seats(data)?
+    for seat in seats:
+        print(f"  {seat_text(seat, home)}")
+    if len(seats) == 0:
+        print("  none taken")
+
+def show_check(data: str, home: str, path: str, changed: bool, uses: list[Use]) -> bool raises IoError, ValueError:
+    """Whether anything speaks against deleting this. `changed` is for a single file: whether it changed in the last hour."""
+    busy = False
+    try:
+        files = scan(path)?
+        size = 0
+        fresh = 0
+        closed = 0
+        for f in files:
+            if f.size < 0:
+                closed += 1
+            else:
+                size += f.size
+                fresh += 1 if f.time > now() - HOUR else 0
+        count = len(files) - closed
+        print(f"{short(path, home)}: {count} file{"" if count == 1 else "s"}, {size_text(size)}")
+        if fresh > 0:
+            busy = True
+            print(f"  files changed in the last hour: {fresh}")
+        if closed > 0:
+            busy = True
+            print(f"  folders inside that could not be read, so nobody knows what is in there: {closed}")
+    except IoError as e:
+        print(f"{short(path, home)}: a single file")
+        if changed:
+            busy = True
+            print("  changed in the last hour")
+    within = [use.copy() for use in uses if inside(use.path, path)]
+    for name, count in programs(within):
+        busy = True
+        example = [use.path for use in within if use.program == name][0]
+        print(f"  {name} has something in here open ({count} {"process" if count == 1 else "processes"}), such as {short(example, home)}")
+    for seat in read_seats(data)?:
+        if inside(seat.folder, path) or inside(path, seat.folder):
+            busy = True
+            print(f"  seat: {seat_text(seat, home)}")
+    print("In use. Ask before you delete it." if busy else "No sign of use right now. That does not mean that nobody needs it.")
+    return busy
+
+def test_uses():
+    uses = read_uses("p12\ncclaude\nfcwd\nn/h/P\nf3\nn/h/P/a b.txt\nf4\nnlocalhost:80\np13\ncclaude\nfcwd\nn/h/P\np9\ncvim\nf5\nn/h/x\n")
+    assert len(uses) == 4 and uses[1] == Use("claude", 12, "3", "/h/P/a b.txt") and uses[3].process == 9
+    assert programs(uses) == [("claude", 2), ("vim", 1)]

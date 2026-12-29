@@ -1,0 +1,170 @@
+# Documents that exist more than once, byte for byte. It only shows them.
+import fs
+from disk import File, inside, place, scan, short, size_text
+
+struct Document:
+    path: str
+    size: i64
+    place: str      # the project or folder that it is counted for
+
+struct Place:
+    all: i64
+    elsewhere: i64              # how many are in another place too
+    within: i64                 # how many are in here more than once
+    others: dict[str, i64]      # which places those are, and how many they share
+
+def names(text: str) -> dict[str, bool]:
+    found: dict[str, bool] = {}
+    for name in text.split():
+        found[name] = True
+    return found
+
+def git_projects(files: list[File]) -> dict[str, str]:
+    """The folders that Git looks after, and for each the project that it belongs to. A working copy belongs to the original."""
+    projects: dict[str, str] = {}
+    for f in files:
+        if f.path.endswith("/.git/HEAD"):
+            root = f.path[:len(f.path) - len("/.git/HEAD")]
+            projects[root] = root.copy()
+        elif f.path.endswith("/.git") and f.size >= 0:
+            root = f.path[:len(f.path) - len("/.git")]
+            projects[root] = root.copy()
+            try:
+                text = fs.read_text(f.path)?.strip()
+                if text.startswith("gitdir: /") and "/worktrees/" in text:
+                    original = text[len("gitdir: "):].split("/worktrees/")[0]
+                    projects[root] = original[:len(original) - len("/.git")] if original.endswith("/.git") else original.copy()
+            except IoError as e:
+                continue      # then it stays a project of its own
+    return projects
+
+def place_of(path: str, projects: dict[str, str], folders: list[str]) -> str:
+    parts = path.split("/")
+    for i in range(len(parts) - 1, 1, -1):
+        folder = "/".join(parts[:i])
+        if folder in projects:
+            return folder
+    return place(path, folders)
+
+def documents(files: list[File], projects: dict[str, str], folders: list[str]) -> list[Document]:
+    kinds = names("md txt csv pdf doc docx odt rtf pages xls xlsx numbers ppt pptx key")
+    made = names("node_modules .git .venv venv site-packages .next build dist")      # downloaded or made by a program
+    found: list[Document] = []
+    for f in files:
+        parts = f.path.split("/")
+        name = parts[-1].lower()
+        if f.size <= 0 or "." not in name or name.split(".")[-1] not in kinds:
+            continue      # size 0: empty, or only in the cloud
+        if len([part for part in parts if part in made or part.endswith(".dist-info")]) > 0:
+            continue
+        if len(found) > 0 and found[-1].path == f.path:
+            continue      # one of the folders is inside another one
+        found.append(Document(f.path, f.size, place_of(f.path, projects, folders)))
+    return found
+
+def same(docs: list[Document]) -> tuple[list[list[i64]], i64]:
+    """The numbers of the documents that have the same contents, together, and how many could not be read."""
+    groups: dict[str, list[i64]] = {}
+    failed = 0
+    for i, doc in enumerate(docs):
+        try:
+            digest = fs.sha256(doc.path)?
+            if digest not in groups:
+                groups[digest] = []
+            groups[digest].append(i)
+        except IoError as e:
+            failed += 1
+    return ([group.copy() for _, group in groups.items()], failed)
+
+def count(docs: list[Document], groups: list[list[i64]], projects: dict[str, str]) -> dict[str, Place]:
+    places: dict[str, Place] = {}
+    for group in groups:
+        here: dict[str, i64] = {}
+        for i in group:
+            here[docs[i].place] = here.get(docs[i].place, 0) + 1
+        for name, times in here.items():
+            if name not in places:
+                places[name] = Place(0, 0, 0, {})
+            others = [other for other in here.keys() if not on_purpose(name, other, projects)]
+            places[name].all += times
+            places[name].within += times if times > 1 else 0
+            places[name].elsewhere += times if len(others) > 0 else 0
+            for other in others:
+                places[name].others[other] = places[name].others.get(other, 0) + times
+    return places
+
+def only_working_copies(docs: list[Document], group: list[i64], projects: dict[str, str]) -> bool:
+    """Whether it is there once in each of several working copies of one project, and nowhere else."""
+    seen: dict[str, bool] = {}
+    for i in group:
+        if docs[i].place in seen or not on_purpose(docs[group[0]].place, docs[i].place, projects):
+            return False
+        seen[docs[i].place] = True
+    return True
+
+def on_purpose(a: str, b: str, projects: dict[str, str]) -> bool:
+    """Whether both are the same place, or working copies of the same Git project."""
+    return a == b or a in projects and b in projects and projects[a] == projects[b]
+
+def show_copies(data: str, home: str, folders: list[str]) raises IoError:
+    files: list[File] = []
+    for folder in folders:
+        files.extend(scan(folder)?)
+    files = sorted(files, key=lambda f: f.path)
+    projects = git_projects(files)
+    docs = documents(files, projects, folders)
+    groups, failed = same(docs)
+    places = count(docs, groups, projects)
+    extra = 0
+    room = 0
+    listed: list[tuple[i64, str]] = []
+    for group in groups:
+        if len(group) < 2:
+            continue
+        size = docs[group[0]].size * (len(group) - 1)
+        extra += len(group) - 1
+        room += size
+        if only_working_copies(docs, group, projects):
+            continue
+        paths = "\n".join(["  " + docs[i].path for i in group])
+        listed.append((-size, f"{len(group)} times, {size_text(docs[group[0]].size)} each\n{paths}\n"))
+    print(f"{len(docs)} documents with {len(groups)} different contents. Exact copies: {extra}, which take {size_text(room)}.")
+    if failed > 0:
+        print(f"Could not be read, so missing here: {failed}")
+    if extra == 0:
+        return
+    print(f"\n{"documents":>10} {"elsewhere":>10} {"twice here":>10}  folder")
+    order = sorted([(-(p.elsewhere + p.within), name) for name, p in places.items() if p.elsewhere + p.within > 0])
+    for _, name in order[:20]:
+        p = places[name]
+        print(f"{p.all:>10} {p.elsewhere:>10} {p.within:>10}  {short(name, home)}")
+        if p.elsewhere > 0:
+            shared, most = sorted([(-n, other) for other, n in p.others.items()])[0]
+            print(f"{"":>32}    {-shared} of them in {short(most, home)}")
+    if len(order) > 20:
+        print(f"{"":>32}  and {len(order) - 20} more folders")
+    working = sorted([(project, name) for name, project in projects.items() if name != project and name in places and project in places])
+    if len(working) > 0:
+        print("\nThese are working copies of the same Git project. What they share is there on purpose, and does not count above.")
+    for project, name in working:
+        print(f"  {short(name, home)}  of  {short(project, home)}")
+    if len(listed) > 0:
+        fs.write_text(data + "/copies.txt", "\n".join([text for _, text in sorted(listed)]))?
+        print(f"\nEvery one with its places, largest first: {short(data + "/copies.txt", home)}")
+
+def test_places():
+    projects = {"/h/P/a": "/h/P/a", "/h/P/w": "/h/P/a", "/h/P/z": "/h/P/z"}
+    assert place_of("/h/P/w/x/y.md", projects, ["/h/P"]) == "/h/P/w" and place_of("/h/P/s/t/u/v.md", projects, ["/h/P"]) == "/h/P/s/t"
+    assert on_purpose("/h/P/a", "/h/P/w", projects) and not on_purpose("/h/P/a", "/h/P/z", projects) and not on_purpose("/h/P/s", "/h/P/a", projects)
+
+def test_only_working_copies():
+    projects = {"/a": "/a", "/w": "/a"}
+    docs = [Document("/a/1.md", 4096, "/a"), Document("/w/1.md", 4096, "/w"), Document("/a/2.md", 4096, "/a"), Document("/b/1.md", 4096, "/b")]
+    assert only_working_copies(docs, [0, 1], projects)
+    assert not only_working_copies(docs, [0, 1, 2], projects) and not only_working_copies(docs, [0, 1, 3], projects) and not only_working_copies(docs, [0, 2], projects)
+
+def test_count():
+    docs = [Document("/a/1.md", 4096, "/a"), Document("/a/2.md", 4096, "/a"), Document("/b/1.md", 4096, "/b"), Document("/w/1.md", 4096, "/w")]
+    places = count(docs, [[0, 1, 2, 3]], {"/a": "/a", "/w": "/a"})
+    assert places["/a"].all == 2 and places["/a"].within == 2 and places["/a"].elsewhere == 2 and len(places["/a"].others) == 1
+    assert places["/b"].within == 0 and places["/b"].others["/a"] == 1 and places["/b"].others["/w"] == 1

@@ -1,0 +1,56 @@
+#!/bin/sh
+# Strandline shows what changed on the disk, what takes the space, and who is working where. It never deletes or moves anything.
+#
+#   strandline look                    compare the disk with the last look, and note the differences
+#   strandline changes [HOURS]         look, then show what is new, gone or grown (24 hours if you give no number)
+#   strandline big [FOLDER]            what takes the most space in there
+#   strandline copies [FOLDER ...]     documents that exist more than once, and in which folders
+#   strandline who                     which AIs are running, and what they said they are doing
+#   strandline sit NAME FOLDER NOTE    take a seat: say who you are, where you work and what you do
+#   strandline leave NAME              give the seat back
+#   strandline check PATH              before deleting: is anybody using this? The exit code is 1 if so
+#   strandline add FOLDER              watch one more folder. At first it watches ~/Projects
+#
+# This script does what the language cannot do yet: list open files, lock, and build the program when strandline.c changed.
+set -eu
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)
+home=$(cd "$HOME" && pwd -P)
+data=${STRANDLINE:-$home/.strandline}
+program=$data/program
+umask 077
+mkdir -p "$data/state" "$data/diary" "$data/seats"
+data=$(cd "$data" && pwd -P)
+[ -e "$data/folders" ] || [ ! -d "$home/Projects" ] || printf '%s\n' "$home/Projects" > "$data/folders"
+if [ ! -x "$program" ] || [ "$here/strandline.c" -nt "$program" ]; then
+    cc -O3 -std=gnu11 -ffp-contract=off -fno-math-errno -w -pthread "$here/strandline.c" -o "$program.$$" -lm
+    mv "$program.$$" "$program"
+fi
+
+real() { # the full path without links, also of something that is not a folder
+    if [ -d "$1" ]; then (cd "$1" && pwd -P); elif [ -e "$1" ]; then echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+    else echo "strandline: there is no $1" >&2; exit 2; fi
+}
+open_files() { /usr/sbin/lsof -nP -u "$(id -u)" "$@" -Fcfn 2>/dev/null || true; }
+askers() { # this script and all that it was started by, because whoever asks does not count as a user
+    pid=$$ all=
+    while [ "${pid:-0}" -gt 1 ]; do all="$all,^$pid" pid=$(ps -o ppid= -p "$pid" | tr -d ' '); done
+    echo "${all#,}"
+}
+watched() { [ -s "$data/folders" ] || { echo "strandline: no folder to watch yet. Choose one with: strandline add FOLDER" >&2; exit 2; }; }
+one_at_a_time() { lockf -k -s -t 300 "$data/lock" "$program" "$home" "$data" "$@"; }
+
+command=${1:-help}
+[ $# -eq 0 ] || shift
+case $command/$# in
+    look/0) watched; one_at_a_time look ;;
+    changes/0 | changes/1) watched; one_at_a_time changes "${1:-24}" ;;
+    big/0 | big/1) path=$(real "${1:-$home/Projects}"); "$program" "$home" "$data" big "$path" ;;
+    copies/*) [ $# -gt 0 ] || set -- "$home/Projects"
+        for path; do shift; path=$(real "$path"); set -- "$@" "$path"; done; "$program" "$home" "$data" copies "$@" ;;
+    who/0) open_files | "$program" "$home" "$data" who ;;
+    sit/[3-9] | sit/[1-9][0-9]*) name=$1 path=$(real "$2"); shift 2; "$program" "$home" "$data" sit "$name" "$path" "$@" ;;
+    leave/1) "$program" "$home" "$data" leave "$1" ;;
+    check/1) path=$(real "$1"); cd /; open_files -p "$(askers)" | "$program" "$home" "$data" check "$path" "$(find "$path" -prune -type f -mmin -60)" ;;
+    add/1) path=$(real "$1"); grep -sqxF "$path" "$data/folders" || printf '%s\n' "$path" >> "$data/folders" ;;
+    *) sed -n '2,12s/^# \{0,1\}//p' "$here/strandline"; exit 2 ;;
+esac
